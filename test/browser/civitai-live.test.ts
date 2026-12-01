@@ -23,6 +23,7 @@ const runPath = '/apps/run/' + blockSlug;
 const label = 'Civitai SAFE';
 const name = 'synthetic-workflow.json';
 const reference = Buffer.from(JSON.stringify({ nodes: [], fixture: 'safe'.repeat(32768) }));
+const smallPickupInterruption = { interruptAfterBytes: 32 * 1024, closeAfterEnd: true };
 const digest = (value: Uint8Array) => createHash('sha256').update(value).digest('hex');
 const expected = digest(reference);
 const configuredBrowser = process.env.SAFE_CIVITAI_LIVE_BROWSER ?? 'chrome';
@@ -117,15 +118,17 @@ interface Mounted {
 interface TransferTrace {
   received: number;
   interrupted: boolean;
+  discardedBytes: number;
+  discardedEnd: boolean;
   outgoing: { offset: number; bytes: number }[];
 }
 
 async function mount(browser: Browser, site: string, block: string, script: string, path = '/', clock = false,
-  probe?: { interruptAfterBytes?: number }): Promise<Mounted> {
+  probe?: { interruptAfterBytes?: number; closeAfterEnd?: boolean }): Promise<Mounted> {
   const profile = await browser.newContext({ acceptDownloads: true, ...(narrowViewport ? { viewport: narrowViewport } : {}) });
   if (probe) {
-    await profile.addInitScript(({ interruptAfterBytes }) => {
-      const trace: TransferTrace = { received: 0, interrupted: false, outgoing: [] };
+    await profile.addInitScript(({ interruptAfterBytes, closeAfterEnd }) => {
+      const trace: TransferTrace = { received: 0, interrupted: false, discardedBytes: 0, discardedEnd: false, outgoing: [] };
       Object.defineProperty(window, 'transferTrace', { value: trace });
       const Peer = window.RTCPeerConnection;
       if (typeof Peer !== 'function') return;
@@ -133,12 +136,26 @@ async function mount(browser: Browser, site: string, block: string, script: stri
         constructor(options?: RTCConfiguration) {
           super(options);
           this.addEventListener('datachannel', ({ channel }) => {
-            channel.addEventListener('message', ({ data }) => {
+            let interrupted = false;
+            channel.addEventListener('message', (event) => {
+              const { data } = event;
+              if (interrupted) {
+                // A graceful close can still deliver pending messages to the app.
+                event.stopImmediatePropagation();
+                if (data instanceof ArrayBuffer) trace.discardedBytes += data.byteLength;
+                if (data === '{"type":"end"}') {
+                  trace.discardedEnd = true;
+                  if (closeAfterEnd) channel.close();
+                }
+                return;
+              }
               if (!(data instanceof ArrayBuffer)) return;
               trace.received += data.byteLength;
               if (!trace.interrupted && interruptAfterBytes && trace.received >= interruptAfterBytes) {
+                interrupted = true;
                 trace.interrupted = true;
-                channel.close();
+                // Drain the small fixture to exercise delivery of the entire queued tail.
+                if (!closeAfterEnd) channel.close();
               }
             });
           });
@@ -184,6 +201,22 @@ async function mount(browser: Browser, site: string, block: string, script: stri
 
 async function transferTrace(app: Mounted) {
   return app.frame.evaluate(() => (window as unknown as { transferTrace: TransferTrace }).transferTrace);
+}
+
+async function assertSmallPickupInterrupted(guest: Mounted) {
+  const status = guest.frame.locator('#live-receiver-status');
+  await status.filter({ hasText: /bytes retained|Incoming file verified|Connection closed before verification/ }).waitFor();
+  const message = await status.textContent();
+  const { interruptAfterBytes } = smallPickupInterruption;
+  const retained = await guest.frame.evaluate((bytes) => bytes.toLocaleString(), interruptAfterBytes);
+  assert.ok(message?.startsWith('Connection interrupted. ' + retained + ' bytes retained.'), message ?? 'Missing pickup status');
+
+  const trace = await transferTrace(guest);
+  assert.equal(trace.interrupted, true);
+  assert.equal(trace.received, interruptAfterBytes);
+  assert.equal(trace.discardedBytes, reference.length - interruptAfterBytes);
+  assert.equal(trace.discardedEnd, true);
+  assert.equal(await guest.frame.getByRole('button', { name: 'Save file', exact: true }).count(), 0);
 }
 
 async function prepare(sender: Mounted, recipients: string) {
@@ -636,7 +669,8 @@ test('a fresh offer resumes the same pickup from its retained byte offset', { ti
       else await guest.frame.getByText('The sender closed the connection before verification.').waitFor();
       await recipientRow(sender, 'Resume guest').getByRole('button', { name: 'Create fresh offer' }).waitFor();
       const interrupted = await transferTrace(guest);
-      assert.ok(interrupted.interrupted && interrupted.received >= interruptAfterBytes && interrupted.received < size);
+      assert.equal(interrupted.interrupted, true);
+      assert.equal(interrupted.received, interruptAfterBytes);
       assert.equal(await guest.frame.getByRole('button', { name: 'Save file', exact: true }).count(), 0);
       if (canResume) {
         assert.ok(await guest.frame.getByRole('button', { name: 'Discard partial file' }).isVisible());
@@ -707,12 +741,12 @@ test('a partial pickup loses its resume point at the original deadline', { timeo
   const script = await hostScript();
   const [sender, guest] = await Promise.all([
     mount(browser, siteCom, block, script, '/', true),
-    mount(browser, siteRed, block, script, '/', true, { interruptAfterBytes: 32 * 1024 }),
+    mount(browser, siteRed, block, script, '/', true, smallPickupInterruption),
   ]);
   await prepare(sender, 'Expire guest');
   const first = await prepareReply(sender, guest, 'Expire guest');
   await connect(sender, 'Expire guest', first.reply);
-  await guest.frame.getByText(/bytes retained/).waitFor();
+  await assertSmallPickupInterrupted(guest);
   const replacement = await prepareReply(sender, guest, 'Expire guest');
   assert.notEqual(replacement.offer, first.offer);
   await Promise.all([sender, guest].map(({ page }) => page.clock.fastForward(pickupWindowMs + 1000)));
@@ -734,13 +768,13 @@ test('discarding a partial pickup or using a sibling offer starts a new copy', {
   for (const mode of ['discard', 'sibling'] as const) {
     const [sender, guest] = await Promise.all([
       mount(browser, siteCom, block, script, '/', false, {}),
-      mount(browser, siteRed, block, script, '/', false, { interruptAfterBytes: 32 * 1024 }),
+      mount(browser, siteRed, block, script, '/', false, smallPickupInterruption),
     ]);
     try {
       await prepare(sender, mode === 'discard' ? 'Guest A' : 'Guest A\nGuest B');
       const first = await prepareReply(sender, guest, 'Guest A');
       await connect(sender, 'Guest A', first.reply);
-      await guest.frame.getByText(/bytes retained/).waitFor();
+      await assertSmallPickupInterrupted(guest);
       if (mode === 'discard') {
         await guest.frame.getByRole('button', { name: 'Discard partial file' }).press('Enter');
         await guest.frame.getByText('Partial file discarded.').waitFor();
