@@ -16,14 +16,14 @@
     "verify:pages": "node scripts/verify-pages.mjs"
   },
   "dependencies": {
-    "@civitai/app-sdk": "0.95.0",
+    "@civitai/app-sdk": "0.101.1",
     "@noble/hashes": "2.4.0",
     "fflate": "0.8.3"
   },
   "devDependencies": {
-    "@types/node": "26.6.10",
+    "@types/node": "26.6.11",
     "esbuild": "0.28.2",
-    "playwright": "1.65.1",
+    "playwright": "1.65.2",
     "typescript": "7.0.2"
   }
 }
